@@ -71,8 +71,11 @@ proc test_set {args} {
     } elseif {$isExclude == 0} {
       foreach f $a { set t($f) 1 }
     } else {
-      foreach f $a { array unset t $f }
-      foreach f $a { array unset t */$f }
+      foreach f $a {
+        foreach n [array names t] {
+          if {[string match $f [file tail $n]]} { unset t($n) }
+        }
+      }
     }
   }
 
@@ -96,6 +99,7 @@ foreach f [glob -nocomplain            \
     $testdir/../ext/recover/*.test     \
     $testdir/../ext/rbu/*.test         \
     $testdir/../ext/intck/*.test       \
+    $testdir/../ext/vec1/test/*.test   \
 ] {
   lappend alltests $f 
 }

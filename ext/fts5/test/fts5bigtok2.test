@@ -16,12 +16,12 @@ source [file join [file dirname [info script]] fts5_common.tcl]
 set testprefix fts5bigtok2
 return_if_no_fts5
 
-set big [string repeat a 1080000000]
+set big [string repeat a 1070000000]
 do_execsql_test 1.0 {
   CREATE VIRTUAL TABLE t USING fts5(x);
 }
 
-do_catchsql_test 1.1 { INSERT INTO t VALUES($big); } {1 {out of memory}}
+do_catchsql_test 1.1 { INSERT INTO t VALUES($big); } {0 {}}
 
 set big {}
 

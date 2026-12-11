@@ -91,7 +91,7 @@ if( !vfsName ){
    VFS or both the "opfs" and "opfs-wl" VFSes.
 */
 const workerId = (Math.random() * 10000000) | 0;
-const isWebLocker = 'opfs-wl'===urlParams.get('vfs');
+const isWebLocker = 'opfs-wl'===vfsName;
 const wPost = (type,...args)=>postMessage({type, payload:args});
 const installAsyncProxy = function(){
   const toss = function(...args){throw new Error(args.join(' '))};
@@ -876,7 +876,7 @@ const installAsyncProxy = function(){
              The waitAsync() counterpart of this block can be used by
              both "opfs" and "opfs-wl", whereas this block can only be
              used by "opfs". Performance comparisons between the two
-             in high-contention tests have been indecisive.
+             in high-contention tests have been inconclusive.
           */
           if('not-equal'!==Atomics.wait(
             state.sabOPView, slotWhichOp, 0, state.asyncIdleWaitTime
