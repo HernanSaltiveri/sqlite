@@ -667,6 +667,9 @@
 #include <assert.h>
 #include <stddef.h>
 #include <ctype.h>
+#ifndef SQLITE_OMIT_FLOATING_POINT
+#include <math.h>
+#endif
 
 /*
 ** Use a macro to replace memcpy() if compiled with SQLITE_INLINE_MEMCPY.
@@ -702,6 +705,16 @@
 #ifndef SQLITE_BIG_DBL
 # define SQLITE_BIG_DBL (1e99)
 #endif
+
+/* The signbit() function is missing from older Microsoft compilers
+** See tag-20261215-01 */
+#if (defined(_MSC_VER) && _MSC_VER<1900) || SQLITE_TEST_BUILTIN_SIGNBIT
+# undef signbit
+# define signbit sqlite3Signbit
+  int sqlite3Signbit(double);
+#endif
+
+
 
 /*
 ** OMIT_TEMPDB is set to 1 if SQLITE_OMIT_TEMPDB is defined, or 0
@@ -1581,7 +1594,7 @@ struct Schema {
 ** The number of different kinds of things that can be limited
 ** using the sqlite3_limit() interface.
 */
-#define SQLITE_N_LIMIT (SQLITE_LIMIT_CTES+1)
+#define SQLITE_N_LIMIT (SQLITE_LIMIT_RECURSION+1)
 
 /*
 ** Lookaside malloc is a set of fixed-size buffers that can be used
@@ -1755,6 +1768,11 @@ struct sqlite3 {
   int nVdbeRead;                /* Number of active VDBEs that read or write */
   int nVdbeWrite;               /* Number of active VDBEs that read and write */
   int nVdbeExec;                /* Number of nested calls to VdbeExec() */
+  int nNoVtabExec;              /* Number of those for SQLITE_PREPARE_NO_VTAB */
+#if SQLITE_MAX_RECURSION>0
+  int nPrepare;                 /* Number of nested calls to prepare() */
+  int mxRecursion;              /* Highwater mark for recursion depth */
+#endif
   int nVDestroy;                /* Number of active OP_VDestroy operations */
   int nExtension;               /* Number of loaded extensions */
   void **aExtension;            /* Array of shared library handles */
@@ -3998,6 +4016,7 @@ struct Parse {
   bft colNamesSet :1;  /* TRUE after OP_ColumnName has been issued to pVdbe */
   bft bHasWith :1;     /* True if statement contains WITH */
   bft okConstFactor:1; /* OK to factor out constants */
+  bft bClrSubtype :1;  /* Clear subtypes of new row values. See iSelfTab */
   bft checkSchema :1;  /* Causes schema cookie check after an error */
   bft usesAinc :1;     /* True if pAinc is valid */
   int nRangeReg;       /* Size of the temporary register block */
@@ -4727,7 +4746,7 @@ void sqlite3WindowUpdate(Parse*, Window*, Window*, FuncDef*);
 Window *sqlite3WindowDup(sqlite3 *db, Expr *pOwner, Window *p);
 Window *sqlite3WindowListDup(sqlite3 *db, Window *p);
 void sqlite3WindowFunctions(void);
-void sqlite3WindowChain(Parse*, Window*, Window*);
+int sqlite3WindowChain(Parse*, Window*, Window*);
 Window *sqlite3WindowAssemble(Parse*, Window*, ExprList*, ExprList*, Token*);
 #else
 # define sqlite3WindowDelete(a,b)
@@ -5503,9 +5522,9 @@ int sqlite3GetInt32(const char *, int*);
 int sqlite3GetUInt32(const char*, u32*);
 int sqlite3Atoi(const char*);
 #ifndef SQLITE_OMIT_UTF16
-int sqlite3Utf16ByteLen(const void *pData, int nByte, int nChar);
+int sqlite3Utf16ByteLen(const void *pData, int nByte, int nUtf8);
 #endif
-int sqlite3Utf8CharLen(const char *pData, int nByte);
+int sqlite3Utf8CharLen(const char *pData);
 u32 sqlite3Utf8Read(const u8**);
 int sqlite3Utf8ReadLimited(const u8*, int, u32*);
 LogEst sqlite3LogEst(u64);
@@ -5665,6 +5684,7 @@ void sqlite3AlterSetNotNull(Parse*, SrcList*, Token*, Token*);
 i64 sqlite3GetToken(const unsigned char *, int *);
 void sqlite3NestedParse(Parse*, const char*, ...);
 void sqlite3ExpirePreparedStatements(sqlite3*, int);
+void sqlite3ExpireRunningStatements(sqlite3*);
 void sqlite3ExpireStmtsUsingSchema(sqlite3*, int, Vdbe*);
 void sqlite3CodeRhsOfIN(Parse*, Expr*, int, int);
 int sqlite3CodeSubselect(Parse*, Expr*);
@@ -6098,7 +6118,8 @@ void sqlite3VectorErrorMsg(Parse*, Expr*);
 const char **sqlite3CompileOptions(int *pnOpt);
 #endif
 
-#if SQLITE_OS_UNIX && defined(SQLITE_OS_KV_OPTIONAL)
+#if (SQLITE_OS_UNIX || SQLITE_OS_OTHER) && defined(SQLITE_OS_KV_OPTIONAL)
+/* Used by the ext/wasm build */
 int sqlite3KvvfsInit(void);
 #endif
 

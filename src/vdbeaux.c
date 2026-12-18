@@ -2509,6 +2509,11 @@ int sqlite3VdbeList(
       p->rc = SQLITE_INTERRUPT;
       rc = SQLITE_ERROR;
       sqlite3VdbeError(p, sqlite3ErrStr(p->rc));
+    }else if( p->expired==1 ){
+      /* The schema was reset, so P4 might point to freed objects */
+      p->rc = SQLITE_SCHEMA;
+      rc = SQLITE_ERROR;
+      sqlite3VdbeError(p, sqlite3ErrStr(p->rc));
     }else{
       char *zP4 = sqlite3VdbeDisplayP4(db, pOp);
       if( p->explain==2 ){
@@ -3269,8 +3274,12 @@ static void checkActiveVdbeCnt(sqlite3 *db){
 #endif
 
 /*
-** Return a bitmask of all schemas referenced by active VDBEs, other
-** than pExcept.
+** Return a bitmask of all schemas referenced by VDBEs, other than
+** pExcept, that are currently running inside of sqlite3VdbeExec().
+**
+** A VDBE that has merely paused, such as after returning SQLITE_ROW,
+** does not count.  If its schema is reset, it is expired, and opcodes
+** that use schema objects check for expiry before doing so.
 */
 void sqlite3VdbeSchemaInUse(sqlite3 *db, Vdbe *pExcept, yDbMask *pM){
   Vdbe *p;
@@ -3278,7 +3287,7 @@ void sqlite3VdbeSchemaInUse(sqlite3 *db, Vdbe *pExcept, yDbMask *pM){
   DbMaskZero(m);
   for(p=db->pVdbe; p; p=p->pVNext){
     if( p==pExcept ) continue;
-    if( p->eVdbeState!=VDBE_RUN_STATE ) continue;
+    if( !p->bInExec ) continue;
     DbMaskUnion(m,p->btreeMask);
   }
   memcpy(pM, &m, sizeof(m));
@@ -3413,6 +3422,11 @@ int sqlite3VdbeHalt(Vdbe *p){
   ** occur after some changes have already been made by the statement, for
   ** example when the key for a second index is too big.  So roll back the
   ** statement transaction if there is one, or else the complete transaction.
+  **
+  ** SQLITE_CORRUPT is a special error for a statement that writes.  The
+  ** write might have stopped part way through changing a b-tree, leaving
+  ** pages that later writes cannot safely use.  SQLITE_CORRUPT_VTAB is
+  ** not special, as it is reported by a virtual table, not the b-tree.
   */
 
   assert( p->eVdbeState==VDBE_RUN_STATE );
@@ -3439,7 +3453,9 @@ int sqlite3VdbeHalt(Vdbe *p){
                     || mrc==SQLITE_IOERR
                     || mrc==SQLITE_INTERRUPT
                     || mrc==SQLITE_FULL
-                    || mrc==SQLITE_TOOBIG;
+                    || mrc==SQLITE_TOOBIG
+                    || (mrc==SQLITE_CORRUPT && !p->readOnly
+                        && p->rc!=SQLITE_CORRUPT_VTAB);
     }else{
       mrc = isSpecialError = 0;
     }
@@ -3457,7 +3473,8 @@ int sqlite3VdbeHalt(Vdbe *p){
       ** the pager to a consistent state.
       */
       if( !p->readOnly || (mrc!=SQLITE_INTERRUPT && mrc!=SQLITE_TOOBIG) ){
-        if( (mrc==SQLITE_NOMEM || mrc==SQLITE_FULL || mrc==SQLITE_TOOBIG)
+        if( (mrc==SQLITE_NOMEM || mrc==SQLITE_FULL || mrc==SQLITE_TOOBIG
+             || mrc==SQLITE_CORRUPT)
          && p->usesStmtJournal
         ){
           eStatementOp = SAVEPOINT_ROLLBACK;
@@ -3530,7 +3547,10 @@ int sqlite3VdbeHalt(Vdbe *p){
     }else if( eStatementOp==0 ){
       if( p->rc==SQLITE_OK || p->errorAction==OE_Fail ){
         eStatementOp = SAVEPOINT_RELEASE;
-      }else if( p->errorAction==OE_Abort ){
+      }else if( p->errorAction==OE_Abort || sqlite3VtabInSync(db) ){
+        /* Roll back only this statement if this is OR ABORT, or if the
+        ** transaction is already ending inside a virtual table xSync,
+        ** xCommit, or xRollback method. */
         eStatementOp = SAVEPOINT_ROLLBACK;
       }else{
         sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
@@ -3596,13 +3616,6 @@ int sqlite3VdbeHalt(Vdbe *p){
   */
   if( db->autoCommit ){
     sqlite3ConnectionUnlocked(db);
-  }
-
-  /* Do any pending schema resets that were deferred because multiple
-  ** VDBEs where active at the same time.
-  */
-  if( db->bPendingSchemaReset && db->nVdbeActive==0 ){
-    sqlite3ResetOneSchema(db, -1, 0);
   }
 
   assert( db->nVdbeActive>0 || db->autoCommit==0 || db->nStatement==0 );
@@ -5419,6 +5432,24 @@ void sqlite3ExpirePreparedStatements(sqlite3 *db, int iCode){
   Vdbe *p;
   for(p = db->pVdbe; p; p=p->pVNext){
     p->expired = iCode+1;
+  }
+}
+
+/*
+** Expire (urgently) every prepared statement that is currently running
+** inside sqlite3VdbeExec() and that might write.  This is called when
+** the transaction is rolled back by an SQL statement that is nested
+** inside another, for example one run by an SQL function or a virtual
+** table method.  The outer writers may not open new b-tree cursors after
+** that, since their write transaction is gone.  OP_OpenRead and
+** OP_OpenWrite check the expired flag and fail with SQLITE_ABORT_ROLLBACK.
+** Outer statements that only read are left alone, since the b-trees keep
+** a read transaction open for them.
+*/
+void sqlite3ExpireRunningStatements(sqlite3 *db){
+  Vdbe *p;
+  for(p = db->pVdbe; p; p=p->pVNext){
+    if( p->bInExec && p->readOnly==0 ) p->expired = 1;
   }
 }
 

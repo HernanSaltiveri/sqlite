@@ -342,12 +342,14 @@ static int alsoAnInt(Mem *pRec, double rValue, i64 *piValue){
 ** looks like a number, convert it into a number.  If it does not
 ** look like a number, leave it alone.
 **
-** If the bTryForInt flag is true, then extra effort is made to give
+** If bTryForInt is non-zero, then extra effort is made to give
 ** an integer representation.  Strings that look like floating point
 ** values but which have no fractional component (example: '48.00')
-** will have a MEM_Int representation when bTryForInt is true.
+** will have a MEM_Int representation when bTryForInt is non-zero.
+** A non-zero bTryForInt is passed as the flags argument to
+** sqlite3VdbeIntegerAffinity() and should include INTAFF_FROMTEXT.
 **
-** If bTryForInt is false, then if the input string contains a decimal
+** If bTryForInt is zero, then if the input string contains a decimal
 ** point or exponential notation, the result is only MEM_Real, even
 ** if there is an exact integer representation of the quantity.
 */
@@ -363,7 +365,7 @@ static void applyNumericAffinity(Mem *pRec, int bTryForInt){
   }else{
     pRec->u.r = rValue;
     pRec->flags |= MEM_Real;
-    if( bTryForInt ) sqlite3VdbeIntegerAffinity(pRec, 1);
+    if( bTryForInt ) sqlite3VdbeIntegerAffinity(pRec, bTryForInt);
   }
   /* TEXT->NUMERIC is many->one.  Hence, it is important to invalidate the
   ** string representation after computing a numeric equivalent, because the
@@ -404,10 +406,14 @@ static void applyAffinity(
     assert( affinity==SQLITE_AFF_INTEGER || affinity==SQLITE_AFF_REAL
              || affinity==SQLITE_AFF_NUMERIC || affinity==SQLITE_AFF_FLEXNUM );
     if( (pRec->flags & MEM_Int)==0 ){ /*OPTIMIZATION-IF-FALSE*/
+      /* Only REAL affinity preserves the sign of -0.0 */
+      int eFlags = affinity==SQLITE_AFF_REAL ? INTAFF_KEEPNEGZERO : 0;
       if( (pRec->flags & (MEM_Real|MEM_IntReal))==0 ){
-        if( pRec->flags & MEM_Str ) applyNumericAffinity(pRec,1);
+        if( pRec->flags & MEM_Str ){
+          applyNumericAffinity(pRec, INTAFF_FROMTEXT|eFlags);
+        }
       }else if( affinity<=SQLITE_AFF_REAL ){
-        sqlite3VdbeIntegerAffinity(pRec, 0);
+        sqlite3VdbeIntegerAffinity(pRec, eFlags);
       }
     }
   }else if( affinity==SQLITE_AFF_TEXT ){
@@ -4036,6 +4042,15 @@ case OP_Savepoint: {
   p1 = pOp->p1;
   zName = pOp->p4.z;
 
+  /* A virtual table xSync, xCommit, or xRollback method may not start
+  ** or end a savepoint, since the transaction is already ending. */
+  if( sqlite3VtabInSync(db) ){
+    sqlite3VdbeError(p, "cannot use savepoints while a virtual table "
+                        "transaction is ending");
+    rc = SQLITE_LOCKED;
+    goto abort_due_to_error;
+  }
+
   /* Assert that the p1 parameter is valid. Also that if there is no open
   ** transaction, then there cannot be any savepoints.
   */
@@ -5724,7 +5739,7 @@ case OP_SeekRowid: {        /* jump0, in3, ncycle */
     ** parts of the prepared statement. */
     Mem x = pIn3[0];
     if( (x.flags & (MEM_Str|MEM_Int|MEM_Real|MEM_IntReal))==MEM_Str ){
-      applyNumericAffinity(&x, 1);
+      applyNumericAffinity(&x, INTAFF_FROMTEXT);
     }
     if( x.flags & MEM_Int ){
       iKey = x.u.i;
@@ -7210,7 +7225,7 @@ case OP_Destroy: {     /* out2 */
   assert( pOp->p1>1 );
   pOut = out2Prerelease(p, pOp);
   pOut->flags = MEM_Null;
-  if( db->nVdbeRead > db->nVDestroy+1 ){
+  if( db->nVdbeRead > db->nVDestroy+1 && !sqlite3FaultSim(900) ){
     rc = SQLITE_LOCKED;
     p->errorAction = OE_Abort;
     goto abort_due_to_error;
@@ -7453,8 +7468,12 @@ case OP_ParseSchema: {
 
   iDb = pOp->p1;
   assert( iDb>=0 && iDb<db->nDb );
+  /* The schema might have been reset by SQL that a virtual table method
+  ** ran while this statement was running.  That is harmless when the
+  ** whole schema is about to be reloaded (P4 is NULL). */
   assert( DbHasProperty(db, iDb, DB_SchemaLoaded)
            || db->mallocFailed
+           || pOp->p4.z==0
            || (CORRUPT_DB && (db->flags & SQLITE_NoSchemaError)!=0) );
 
   /* ParseSchema is never invoked on a read-only database */
@@ -7463,6 +7482,8 @@ case OP_ParseSchema: {
 #ifndef SQLITE_OMIT_ALTERTABLE
   if( pOp->p4.z==0 ){
     assert( pOp->p5!=0 );
+    /* Do not free a schema that a virtual table constructor is using */
+    if( db->nSchemaLock ) goto abort_due_to_schema_busy;
     sqlite3ExpireStmtsUsingSchema(db, iDb, p);
     sqlite3SchemaClear(db->aDb[iDb].pSchema);
     db->mDbFlags &= ~DBFLAG_SchemaKnownOk;
@@ -8495,6 +8516,7 @@ case OP_JournalMode: {    /* out2 */
 */
 case OP_Vacuum: {
   assert( p->readOnly==0 );
+  if( db->pParse ) goto abort_due_to_schema_busy;
   rc = sqlite3RunVacuum(&p->zErrMsg, db, pOp->p1,
                         pOp->p2 ? &aMem[pOp->p2] : 0);
   if( rc ) goto abort_due_to_error;
@@ -8631,6 +8653,14 @@ case OP_TableLock: {
 */
 case OP_VBegin: {
   VTable *pVTab;
+  if( db->nNoVtabExec>0 ){
+    /* A virtual table is running one of its own SQLITE_PREPARE_NO_VTAB
+    ** statements, and some function or trigger it started has come back
+    ** here.  The virtual table might not be in a state to be used. */
+    sqlite3VdbeError(p, "unsafe use of a virtual table");
+    rc = SQLITE_ERROR;
+    goto abort_due_to_error;
+  }
   pVTab = pOp->p4.pVtab;
   rc = sqlite3VtabBegin(db, pVTab);
   if( pVTab ) sqlite3VtabImportErrmsg(p, pVTab->pVtab);
@@ -8699,6 +8729,12 @@ case OP_VOpen: {             /* ncycle */
   const sqlite3_module *pModule;
 
   assert( p->bIsReader );
+  if( db->nNoVtabExec>0 ){
+    /* See the comment on the same test in OP_VBegin */
+    sqlite3VdbeError(p, "unsafe use of a virtual table");
+    rc = SQLITE_ERROR;
+    goto abort_due_to_error;
+  }
   pCur = p->apCsr[pOp->p1];
   if( pCur!=0
    && ALWAYS( pCur->eCurType==CURTYPE_VTAB )
@@ -8714,9 +8750,14 @@ case OP_VOpen: {             /* ncycle */
     goto abort_due_to_error;
   }
   pModule = pVtab->pModule;
+  /* Count the new cursor now, so that xOpen cannot drop the table */
+  pVtab->nRef++;
   rc = pModule->xOpen(pVtab, &pVCur);
   sqlite3VtabImportErrmsg(p, pVtab);
-  if( rc ) goto abort_due_to_error;
+  if( rc ){
+    pVtab->nRef--;
+    goto abort_due_to_error;
+  }
 
   /* Initialize sqlite3_vtab_cursor base class */
   pVCur->pVtab = pVtab;
@@ -8725,9 +8766,9 @@ case OP_VOpen: {             /* ncycle */
   pCur = allocateCursor(p, pOp->p1, 0, CURTYPE_VTAB);
   if( pCur ){
     pCur->uc.pVCur = pVCur;
-    pVtab->nRef++;
   }else{
     assert( db->mallocFailed );
+    pVtab->nRef--;
     pModule->xClose(pVCur);
     goto no_mem;
   }
@@ -8767,8 +8808,10 @@ case OP_VCheck: {             /* out2 */
   assert( pModule->xIntegrity!=0 );
   sqlite3VtabLock(pTab->u.vtab.p);
   assert( pOp->p1>=0 && pOp->p1<db->nDb );
+  pVtab->nRef++;  /* Do not let xIntegrity drop the table */
   rc = pModule->xIntegrity(pVtab, db->aDb[pOp->p1].zDbSName, pTab->zName,
                            pOp->p3, &zErr);
+  pVtab->nRef--;
   sqlite3VtabUnlock(pTab->u.vtab.p);
   if( rc ){
     sqlite3_free(zErr);
@@ -9007,7 +9050,9 @@ case OP_VRename: {
   testcase( pName->enc==SQLITE_UTF16LE );
   rc = sqlite3VdbeChangeEncoding(pName, SQLITE_UTF8);
   if( rc ) goto abort_due_to_error;
+  pVtab->nRef++;  /* Do not let xRename drop the table */
   rc = pVtab->pModule->xRename(pVtab, pName->z);
+  pVtab->nRef--;
   if( isLegacy==0 ) db->flags &= ~(u64)SQLITE_LegacyAlter;
   sqlite3VtabImportErrmsg(p, pVtab);
   p->expired = 0;
@@ -9079,7 +9124,9 @@ case OP_VUpdate: {
       pX++;
     }
     db->vtabOnConflict = pOp->p5;
+    pVtab->nRef++;  /* Do not let xUpdate drop the table */
     rc = pModule->xUpdate(pVtab, nArg, apArg, &rowid);
+    pVtab->nRef--;
     db->vtabOnConflict = vtabOnConflict;
     sqlite3VtabImportErrmsg(p, pVtab);
     if( rc==SQLITE_OK && pOp->p1 ){
@@ -9405,6 +9452,23 @@ case OP_Init: {          /* jump0 */
 
   /* OP_Init is always instruction 0 */
   assert( pOp==p->aOp || pOp->opcode==OP_Trace );
+
+#if SQLITE_MAX_RECURSION>0
+  /* Refuse to start the statement if that would exceed the recursion
+  ** limit.  The check is here, rather than in sqlite3_step(), so that
+  ** it runs once per statement and not once per row.  The limit is
+  ** never less than mxRecursion, so the limit only needs to be checked
+  ** when the highwater mark is about to increase. */
+  assert( db->mxRecursion<=db->aLimit[SQLITE_LIMIT_RECURSION] );
+  if( db->nVdbeExec+db->nPrepare>db->mxRecursion ){
+    if( db->nVdbeExec+db->nPrepare>db->aLimit[SQLITE_LIMIT_RECURSION] ){
+      sqlite3VdbeError(p, "recursion limit exceeded");
+      rc = SQLITE_ERROR;
+      goto abort_due_to_error;
+    }
+    db->mxRecursion = db->nVdbeExec+db->nPrepare;
+  }
+#endif
 
 #ifndef SQLITE_OMIT_TRACE
   if( (db->mTrace & (SQLITE_TRACE_STMT|SQLITE_TRACE_LEGACY))!=0

@@ -685,11 +685,16 @@ void sqlite3ResetAllSchemasOfConnection(sqlite3 *db){
   }
   sqlite3ExpirePreparedStatements(db, 0);
   db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
-  sqlite3VtabUnlockList(db);
-  sqlite3BtreeLeaveAll(db);
   if( db->nSchemaLock==0 ){
     sqlite3CollapseDatabaseArray(db);
   }
+  /* Run xDisconnect only after the aDb[] array is consistent again, as
+  ** xDisconnect might run SQL that reads the schema.  If a statement is
+  ** still running, perhaps halting after a rollback, leave the xDisconnect
+  ** calls for the next sqlite3_prepare(), since SQL run now could start a
+  ** new transaction that nothing would commit or roll back. */
+  if( db->nVdbeActive==0 ) sqlite3VtabUnlockList(db);
+  sqlite3BtreeLeaveAll(db);
 }
 
 /*
@@ -5481,7 +5486,7 @@ void sqlite3Savepoint(Parse *pParse, int op, Token *pName){
 */
 int sqlite3OpenTempDatabase(Parse *pParse){
   sqlite3 *db = pParse->db;
-  if( db->aDb[1].pBt==0 && !pParse->explain ){
+  if( db->aDb[1].pBt==0 ){
     int rc;
     Btree *pBt;
     static const int flags =

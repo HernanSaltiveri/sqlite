@@ -177,7 +177,9 @@ int sqlite3ExprDataType(const Expr *pExpr){
 */
 int sqlite3ExprTextMayBeNumeric(const Expr *pExpr){
   if( sqlite3ExprDataType(pExpr) & 0x01 ) return 1;
-  pExpr = sqlite3ExprSkipCollate((Expr*)pExpr);
+  while( pExpr->op==TK_COLLATE || pExpr->op==TK_IF_NULL_ROW ){
+    pExpr = pExpr->pLeft;
+  }
   if( pExpr->op==TK_COLUMN ){
     assert( ExprUseYTab(pExpr) && pExpr->y.pTab!=0 );
     /* A rowid is numeric, so sqlite3ExprDataType() has already returned. */
@@ -4533,9 +4535,10 @@ static void sqlite3ExprCodeIN(
     */
     if( nVector==1 ){
       char aff = zAff[0];
-      if( aff>=SQLITE_AFF_TEXT && aff!=sqlite3ExprAffinity(pLeft) ){
-        /* The OP_Affinity below may change the value. In this case, create a
-        ** copy of rLhs to run OP_Affinity on, in case the original register
+      if( aff>=SQLITE_AFF_TEXT ){
+        /* The OP_Affinity below may change the value, even if pLeft has the
+        ** same affinity, as with the USING column of a FULL JOIN.  So run
+        ** OP_Affinity on a copy of rLhs, in case the original register
         ** is used again (e.g. if it is TK_AGG_COLUMN).  */
         int rTmp = sqlite3GetTempReg(pParse);
         sqlite3VdbeAddOp3(v, OP_Copy, rLhs, rTmp, 0);
@@ -4792,6 +4795,7 @@ void sqlite3ExprCodeGeneratedColumn(
   int iAddr;
   Vdbe *v = pParse->pVdbe;
   int nErr = pParse->nErr;
+  u8 bClrSubtype = pParse->bClrSubtype;
   assert( v!=0 );
   assert( pParse->iSelfTab!=0 );
 #if SQLITE_MAX_EXPR_DEPTH>0
@@ -4809,7 +4813,11 @@ void sqlite3ExprCodeGeneratedColumn(
   }else{
     iAddr = 0;
   }
+  /* If the generated column is a copy of some other column of a new row, it
+  ** must not inherit a subtype that will not be there when it is read back. */
+  pParse->bClrSubtype = (pParse->iSelfTab<0);
   sqlite3ExprCodeCopy(pParse, sqlite3ColumnExpr(pTab,pCol), regOut);
+  pParse->bClrSubtype = bClrSubtype;
   if( (pCol->colFlags & COLFLAG_VIRTUAL)!=0
    && (pTab->tabFlags & TF_Strict)!=0
   ){
@@ -5130,6 +5138,39 @@ static int exprNodeCanReturnSubtype(Walker *pWalker, Expr *pExpr){
    || pExpr->op==TK_COLLATE || pExpr->op==TK_CAST 
   ){
     return WRC_Continue;
+  }
+#ifndef SQLITE_OMIT_GENERATED_COLUMNS
+  if( (pExpr->op==TK_COLUMN || pExpr->op==TK_AGG_COLUMN)
+   && ALWAYS(ExprUseYTab(pExpr))
+   && pExpr->y.pTab!=0
+   && pExpr->iColumn>=0
+   && !IsVirtual(pExpr->y.pTab)
+   && ALWAYS(pExpr->iColumn<pExpr->y.pTab->nCol)
+  ){
+    Table *pTab = pExpr->y.pTab;
+    Column *pCol = &pTab->aCol[pExpr->iColumn];
+    if( (pCol->colFlags & COLFLAG_VIRTUAL)
+     && !(pCol->colFlags & COLFLAG_BUSY)
+    ){
+      pCol->colFlags |= COLFLAG_BUSY;
+      if( sqlite3ExprCanReturnSubtype(pWalker->pParse,
+                                      sqlite3ColumnExpr(pTab,pCol)) ){
+        pWalker->eCode = 1;
+      }
+      pCol->colFlags &= ~COLFLAG_BUSY;
+      if( pWalker->eCode ) return WRC_Abort;
+    }
+    return WRC_Prune;
+  }
+#endif
+  if( pExpr->op==TK_SUBTYPE ){
+    /* A TK_SUBTYPE with a non-NULL pRight may return a subtype. */
+    if( ALWAYS(pExpr->pRight) ){
+      pWalker->eCode = 1;
+      return WRC_Abort;
+    }else{
+      return WRC_Prune;
+    }
   }
   if( pExpr->op!=TK_FUNCTION && pExpr->op!=TK_AGG_FUNCTION ){
     return WRC_Prune;
@@ -5520,9 +5561,17 @@ expr_code_doover:
               sqlite3ExprCodeGeneratedColumn(pParse, pTab, pCol, iSrc);
             }
             pCol->colFlags &= ~(COLFLAG_BUSY|COLFLAG_NOTAVAIL);
+            if( pParse->bClrSubtype && (pCol->colFlags & COLFLAG_STORED)!=0 ){
+              sqlite3VdbeAddOp1(v, OP_ClrSubtype, iSrc);
+            }
+            /* The subtype of a VIRTUAL column is not cleared, as the same
+            ** subtype is generated when the column is read back. */
             return iSrc;
-          }else
+          }
 #endif /* SQLITE_OMIT_GENERATED_COLUMNS */
+          if( pParse->bClrSubtype ){
+            sqlite3VdbeAddOp1(v, OP_ClrSubtype, iSrc);
+          }
           if( pCol->affinity==SQLITE_AFF_REAL ){
             sqlite3VdbeAddOp2(v, OP_SCopy, iSrc, target);
             sqlite3VdbeAddOp1(v, OP_RealAffinity, target);
@@ -5543,9 +5592,22 @@ expr_code_doover:
       }
       assert( ExprUseYTab(pExpr) );
       assert( pExpr->y.pTab!=0 );
-      iReg = sqlite3ExprCodeGetColumn(pParse, pExpr->y.pTab,
-                               pExpr->iColumn, iTab, target,
-                               pExpr->op2);
+
+      {
+        IndexedExpr *pSaved = pParse->pIdxEpr;
+        if( ExprHasProperty(pExpr, EP_SubtArg)
+         && sqlite3ExprCanReturnSubtype(pParse, pExpr)
+        ){
+          /* This must be a VIRTUAL column. If it might have a subtype, and
+          ** it matters in this context, temporarily set pIdxEpr==0 to
+          ** ensure that the value is not read from an index (in which case
+          ** it would not have the subtype).  */
+          pParse->pIdxEpr = 0;
+        }
+        iReg = sqlite3ExprCodeGetColumn(pParse, pExpr->y.pTab, 
+            pExpr->iColumn, iTab, target, pExpr->op2);
+        pParse->pIdxEpr = pSaved;
+      }
       return iReg;
     }
     case TK_INTEGER: {
@@ -5849,6 +5911,7 @@ expr_code_doover:
         }
       }
       if( pFarg ){
+        u8 bClrSubtypeSave = pParse->bClrSubtype;
         if( constMask ){
           r1 = pParse->nMem+1;
           pParse->nMem += nFarg;
@@ -5878,7 +5941,13 @@ expr_code_doover:
           }
         }
 
+        if( pParse->iSelfTab<0 && (pDef->funcFlags & SQLITE_SUBTYPE)!=0 ){
+          /* This function can see the subtypes of its arguments. Ensure that
+          ** any new row values used by the arguments do not have subtypes. */
+          pParse->bClrSubtype = 1;
+        }
         sqlite3ExprCodeExprList(pParse, pFarg, r1, 0, SQLITE_ECEL_FACTOR);
+        pParse->bClrSubtype = bClrSubtypeSave;
       }else{
         r1 = 0;
       }
@@ -6063,6 +6132,23 @@ expr_code_doover:
 
     case TK_VECTOR: {
       sqlite3ErrorMsg(pParse, "row value misused");
+      break;
+    }
+
+    /* TK_SUBTYPE nodes are generated only by the window-function rewrite
+    ** in window.c. If pRight is NULL, return the subtype of pLeft as an 
+    ** integer (NULL for no subtype). Otherwise, return the value of pLeft 
+    ** with its subtype set to the integer (or NULL) value of pRight. */
+    case TK_SUBTYPE: {
+      if( pExpr->pRight==0 ){
+        r1 = sqlite3ExprCodeTemp(pParse, pExpr->pLeft, &regFree1);
+        sqlite3VdbeAddOp2(v, OP_GetSubtype, r1, target);
+      }else{
+        sqlite3ExprCode(pParse, pExpr->pLeft, target);
+        r2 = sqlite3ExprCodeTemp(pParse, pExpr->pRight, &regFree2);
+        sqlite3VdbeAddOp2(v, OP_SetSubtype, r2, target);
+      }
+      inReg = target;
       break;
     }
 
@@ -7799,6 +7885,13 @@ static void findOrCreateAggInfoColumn(
      && pCol->iColumn==pExpr->iColumn
      && pExpr->op!=TK_IF_NULL_ROW
     ){
+      /* If this instance of the column is an argument to a function
+      ** that takes subtypes, set the flag on pCol->pCExpr as well. This
+      ** is so that it doesn't read the column from an index if the
+      ** column is actually a VIRTUAL column.  tag-20261218-01 */
+      if( pCol->pCExpr ){
+        pCol->pCExpr->flags |= (pExpr->flags & EP_SubtArg);
+      }
       goto fix_up_expr;
     }
   }

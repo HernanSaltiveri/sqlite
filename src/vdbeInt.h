@@ -525,6 +525,7 @@ struct Vdbe {
   bft readOnly:1;         /* True for statements that do not write */
   bft bIsReader:1;        /* True for statements that read */
   bft haveEqpOps:1;       /* Bytecode supports EXPLAIN QUERY PLAN */
+  bft bInExec:1;          /* True while sqlite3VdbeExec() is running */
   yDbMask btreeMask;      /* Bitmask of db->aDb[] entries referenced */
   yDbMask lockMask;       /* Subset of btreeMask that requires a lock */
   u32 aCounter[9];        /* Counters used by sqlite3_stmt_status() */
@@ -686,7 +687,10 @@ int sqlite3VdbeMemIntegerify(Mem*);
 double sqlite3VdbeRealValue(Mem*);
 int sqlite3MemRealValueRC(Mem*, double*);
 int sqlite3VdbeBooleanValue(Mem*, int ifNull);
-void sqlite3VdbeIntegerAffinity(Mem*,int bFromText);
+void sqlite3VdbeIntegerAffinity(Mem*,int);
+/* Flags for the second argument to sqlite3VdbeIntegerAffinity() */
+#define INTAFF_FROMTEXT    0x01  /* The value was originally text */
+#define INTAFF_KEEPNEGZERO 0x02  /* Leave -0.0 as a REAL (for REAL affinity) */
 int sqlite3VdbeMemRealify(Mem*);
 int sqlite3VdbeMemNumerify(Mem*);
 int sqlite3VdbeMemCast(Mem*,u8,u8);

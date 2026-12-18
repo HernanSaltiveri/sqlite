@@ -16,9 +16,6 @@
 #include "sqliteInt.h"
 #include <stdlib.h>
 #include <assert.h>
-#ifndef SQLITE_OMIT_FLOATING_POINT
-#include <math.h>
-#endif
 #include "vdbeInt.h"
 
 /*
@@ -1013,7 +1010,7 @@ static void likeFunc(
     */
     const unsigned char *zEsc = sqlite3_value_text(argv[2]);
     if( zEsc==0 ) return;
-    if( sqlite3Utf8CharLen((char*)zEsc, -1)!=1 ){
+    if( sqlite3Utf8CharLen((char*)zEsc)!=1 ){
       sqlite3_result_error(context,
           "ESCAPE expression must be a single character", -1);
       return;
@@ -1738,6 +1735,12 @@ static void concatFuncCore(
   sqlite3 *db = sqlite3_context_db_handle(context);
   for(i=0; i<argc; i++){
     if( sqlite3_value_type(argv[i])!=SQLITE_NULL ){
+      /* Convert to text before measuring, as the length of a BLOB can
+      ** change when it is converted from UTF-16. */
+      if( sqlite3_value_text(argv[i])==0 ){
+        sqlite3_result_error_nomem(context);
+        return;
+      }
       n += sqlite3_value_bytes(argv[i]);
       nNotNull++;
     }
@@ -1758,9 +1761,9 @@ static void concatFuncCore(
   j = 0;
   for(i=0; i<argc; i++){
     if( sqlite3_value_type(argv[i])!=SQLITE_NULL ){
-      int k = sqlite3_value_bytes(argv[i]);
       const char *v = (const char*)sqlite3_value_text(argv[i]);
-      if( v!=0 ){
+      int k = sqlite3_value_bytes(argv[i]);
+      if( ALWAYS(v!=0) ){
         if( bNotNull && nSep>0 ){
           memcpy(&z[j], zSep, nSep);
           j += nSep;
